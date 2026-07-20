@@ -2,6 +2,7 @@ import { Context, Next } from "hono";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Env, Variables, AccessUser } from "../bindings";
 import { Errors } from "../lib/errors";
+import { isEmailConfigured } from "../emails/transport";
 
 // Cache JWKS to avoid fetching on every request
 let jwksCache: ReturnType<typeof createRemoteJWKSet> | null = null;
@@ -83,7 +84,7 @@ export function getUser(c: Context<{ Bindings: Env; Variables: Variables }>): Ac
  * Check auth status endpoint - returns user info if authenticated
  */
 export async function checkAuth(c: Context<{ Bindings: Env; Variables: Variables }>) {
-  const transactionalEmailEnabled = !!(c.env.RESEND_API_KEY && c.env.RESEND_FROM_EMAIL);
+  const transactionalEmailEnabled = isEmailConfigured(c.env);
 
   // If Cloudflare Access is not configured, return mock auth
   if (!c.env.CF_ACCESS_TEAM_DOMAIN || !c.env.CF_ACCESS_AUD) {

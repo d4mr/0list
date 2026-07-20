@@ -1,13 +1,27 @@
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
-import { eq, and, like, desc, asc, sql, count } from "drizzle-orm";
+import { eq, and, or, like, desc, asc, sql, count, inArray } from "drizzle-orm";
+import type { Context } from "hono";
+import { render } from "@react-email/render";
+import * as React from "react";
 import type { Env, Variables } from "../bindings";
-import { createDb, waitlists, signups } from "../db";
+import { createDb, waitlists, signups, emailCampaigns, emailMessages, emailEvents } from "../db";
 import { Errors } from "../lib/errors";
-import { slugify, getBaseUrl } from "../lib/utils";
+import { slugify, getBaseUrl, normalizeEmail, isValidEmail, generateToken } from "../lib/utils";
+import type { Waitlist, EmailCampaign } from "../db/schema";
 import { requireAuth, checkAuth } from "../middleware/auth";
 import { renderEmailPreview } from "../emails/send";
+import {
+  ensureCampaignRow,
+  sendCampaignToSignup,
+  sendCampaignTest,
+  listJoinCampaignsFor,
+  type MailerContext,
+} from "../emails/mailer";
+import { isEmailConfigured } from "../emails/transport";
+import { notifyNewSignup } from "../notify";
+import { getCampaign, listCampaigns, sampleProps, type CampaignDefinition } from "../campaigns";
 
 // ============ Schemas ============
 
@@ -28,12 +42,9 @@ const createWaitlistSchema = z.object({
   doubleOptIn: z.boolean().nullish(),
   redirectUrl: z.string().url().nullish(),
   customFields: z.array(customFieldSchema).nullish(),
-  notifyOnSignup: z.boolean().nullish(),
-  notifyEmail: z.string().email().nullish(),
   webhookUrl: z.string().url().nullish(),
   emailFromName: z.string().nullish(),
   emailSubjectConfirmation: z.string().nullish(),
-  emailSubjectWelcome: z.string().nullish(),
   allowedOrigins: z.array(z.string()).nullish(),
 });
 
@@ -41,6 +52,20 @@ const updateWaitlistSchema = createWaitlistSchema.partial();
 
 const updateSignupSchema = z.object({
   status: z.enum(["pending", "confirmed", "invited"]).optional(),
+});
+
+// Manually assign a specific (usually reserved) position to an email. Mirrors a
+// public join so the same hooks fire (welcome campaign + operator notify + webhook).
+const assignReservedSchema = z.object({
+  email: z.string().email(),
+  position: z.number().int().min(0),
+  status: z.enum(["pending", "confirmed", "invited"]).optional(),
+  customData: z.record(z.string(), z.string()).optional(),
+  referralSource: z.string().optional(),
+  // Default true: a hand-assigned member is a real, confirmed member and
+  // should be welcomed + announced exactly like an organic signup.
+  sendWelcome: z.boolean().optional(),
+  notify: z.boolean().optional(),
 });
 
 const signupsQuerySchema = z.object({
@@ -57,6 +82,128 @@ const statsQuerySchema = z.object({
   to: z.string().optional(),   // ISO date string
   compare: z.enum(["true", "false"]).optional(), // Compare to previous period
 });
+
+const sendCampaignSchema = z.object({
+  // Per-call batch cap. Each recipient costs ~1 provider call + 1 PostHog
+  // capture + a few D1 ops, all of which count toward the Workers subrequest
+  // limit (~50 free / 1000 paid). 50 keeps a batch safely under the paid cap
+  // and the CPU budget for N React-email renders; the CLI loops until drained.
+  // On the free plan, pass a smaller --batch (≤15).
+  limit: z.number().int().min(1).max(50).optional(),
+  dryRun: z.boolean().optional(),
+  // Optionally target a single recipient (e.g. resend / test). Mutually
+  // exclusive with batch selection — when set, only this recipient is (re)sent.
+  signupId: z.string().optional(),
+  email: z.string().email().optional(),
+  // Test send: deliver to the single recipient WITHOUT the at-most-once guard
+  // (no dedup, nothing recorded) so it can be re-fired while iterating. Requires
+  // signupId/email and an EXISTING signup (we never create one). Ignored for
+  // batch sends.
+  test: z.boolean().optional(),
+});
+
+const messagesQuerySchema = z.object({
+  campaign: z.string().optional(), // campaign key filter
+  page: z.string().optional(),
+  limit: z.string().optional(),
+});
+
+// ============ Helpers ============
+
+// Batch-control classification of Cloudflare email error codes.
+//  - THROTTLE: transient/quota → stop the batch and let the CLL back off and
+//    resume later (the rest are still deliverable).
+//  - FATAL: a global config/payload problem (unverified domain, broken
+//    template, oversized content) → every remaining send fails identically, so
+//    stop and surface it; an operator must fix it, then re-run.
+// Anything not listed (E_RECIPIENT_*, E_DELIVERY_FAILED, unknown) is
+// recipient-specific → the batch continues past it.
+const THROTTLE_ERROR_CODES = new Set([
+  "E_RATE_LIMIT_EXCEEDED",
+  "E_DAILY_LIMIT_EXCEEDED",
+  "E_INTERNAL_SERVER_ERROR",
+]);
+const FATAL_BATCH_ERROR_CODES = new Set([
+  "E_SENDER_NOT_VERIFIED",
+  "E_SENDER_DOMAIN_NOT_AVAILABLE",
+  "E_VALIDATION_ERROR",
+  "E_FIELD_MISSING",
+  "E_CONTENT_TOO_LARGE",
+  "E_TOO_MANY_RECIPIENTS",
+  "E_TOO_MANY_ATTACHMENTS",
+  "E_HEADER_NOT_ALLOWED",
+  "E_HEADER_USE_API_FIELD",
+  "E_HEADER_VALUE_INVALID",
+  "E_HEADER_VALUE_TOO_LONG",
+  "E_HEADER_NAME_INVALID",
+  "E_HEADERS_TOO_LARGE",
+  "E_HEADERS_TOO_MANY",
+]);
+
+// Eligibility predicate for a campaign send: signups in this waitlist that
+// are reachable (confirmed/invited), not opted out, and whose message for this
+// campaign is absent or "failed" (transient). A "pending" row (in flight /
+// stranded) or "undeliverable"/"sent" row is excluded — so a crashed mid-send
+// never loops and a dead address isn't retried forever. The per-recipient
+// atomic claim in the mailer is the real guard; this just avoids selecting
+// rows we know we'll skip.
+function eligibleFor(waitlistId: string, campaignId: string) {
+  return and(
+    eq(signups.waitlistId, waitlistId),
+    inArray(signups.status, ["confirmed", "invited"]),
+    sql`${signups.unsubscribedAt} IS NULL`,
+    sql`NOT EXISTS (SELECT 1 FROM email_messages m WHERE m.signup_id = ${signups.id} AND m.campaign_id = ${campaignId} AND m.status IN ('sent', 'pending', 'undeliverable'))`
+  );
+}
+
+function adminMailerCtx(
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+  db: ReturnType<typeof createDb>
+): MailerContext {
+  return {
+    env: c.env,
+    db,
+    baseUrl: getBaseUrl(c),
+    defer: (p) => c.executionCtx.waitUntil(p.catch(() => {})),
+  };
+}
+
+// Resolve a code campaign's `audience.lists` to concrete (waitlist, DB-row)
+// targets, materializing the per-list state row on demand. `missing` lists a
+// slug that has no waitlist (a config typo) so the caller can surface it.
+async function resolveCampaignTargets(
+  db: ReturnType<typeof createDb>,
+  campaign: CampaignDefinition
+): Promise<{ targets: { waitlist: Waitlist; dbCampaign: EmailCampaign }[]; missing: string[] }> {
+  const targets: { waitlist: Waitlist; dbCampaign: EmailCampaign }[] = [];
+  const missing: string[] = [];
+  for (const slug of campaign.audience.lists) {
+    const wl = await db.query.waitlists.findFirst({ where: eq(waitlists.slug, slug) });
+    if (!wl) {
+      missing.push(slug);
+      continue;
+    }
+    const dbCampaign = await ensureCampaignRow(db, wl, campaign);
+    targets.push({ waitlist: wl, dbCampaign });
+  }
+  return { targets, missing };
+}
+
+// Sum eligible-recipient count across a campaign's targets.
+async function remainingFor(
+  db: ReturnType<typeof createDb>,
+  targets: { waitlist: Waitlist; dbCampaign: EmailCampaign }[]
+): Promise<number> {
+  let n = 0;
+  for (const t of targets) {
+    const [r] = await db
+      .select({ count: count() })
+      .from(signups)
+      .where(eligibleFor(t.waitlist.id, t.dbCampaign.id));
+    n += r?.count ?? 0;
+  }
+  return n;
+}
 
 // ============ Create Routes ============
 
@@ -294,12 +441,9 @@ const adminRoutes = new Hono<{ Bindings: Env; Variables: Variables }>()
         doubleOptIn: body.doubleOptIn ?? true,
         redirectUrl: body.redirectUrl ?? null,
         customFields: body.customFields || [],
-        notifyOnSignup: body.notifyOnSignup ?? true,
-        notifyEmail: body.notifyEmail ?? null,
         webhookUrl: body.webhookUrl ?? null,
         emailFromName: body.emailFromName ?? null,
         emailSubjectConfirmation: body.emailSubjectConfirmation ?? null,
-        emailSubjectWelcome: body.emailSubjectWelcome ?? null,
       })
       .returning();
 
@@ -514,6 +658,157 @@ const adminRoutes = new Hono<{ Bindings: Env; Variables: Variables }>()
     return c.json({ signup: updated });
   })
 
+  // Manually assign a specific (usually reserved) position to an email. This
+  // is the proper path for friends-and-family / early access / numbered drops:
+  // the signup is inserted through the SAME machinery as a public join, so the
+  // welcome campaign, operator notification, and webhook all fire. `position` is
+  // immutable + UNIQUE per waitlist, so collisions are rejected (never a silent
+  // reassignment). :id accepts a waitlist slug or id for CLI ergonomics.
+  .post("/waitlists/:id/reserved", zValidator("json", assignReservedSchema), async (c) => {
+    const { id } = c.req.param();
+    const body = c.req.valid("json");
+    const db = createDb(c.env.DB);
+
+    const waitlist = await db.query.waitlists.findFirst({
+      where: or(eq(waitlists.id, id), eq(waitlists.slug, id)),
+    });
+    if (!waitlist) throw Errors.WaitlistNotFound();
+
+    const email = normalizeEmail(body.email);
+    if (!isValidEmail(email)) throw Errors.InvalidEmail();
+
+    const status = body.status ?? "confirmed";
+
+    // Validate custom fields against the waitlist's schema, exactly as a public
+    // signup does — required fields must be present, and only defined keys are
+    // stored. Keeps the welcome campaign + emails whole.
+    const customFields = waitlist.customFields || [];
+    const customData: Record<string, string> = {};
+    for (const field of customFields) {
+      const value = body.customData?.[field.key];
+      if (field.required && (!value || value.trim() === "")) {
+        throw Errors.ValidationError(`${field.label} is required`);
+      }
+      if (value) customData[field.key] = value.trim();
+    }
+
+    // Email is unique per waitlist and a position is immutable — so we never
+    // silently move an existing member. Surface their current number instead.
+    const existingEmail = await db.query.signups.findFirst({
+      where: and(eq(signups.waitlistId, waitlist.id), eq(signups.email, email)),
+    });
+    if (existingEmail) {
+      throw Errors.ValidationError(
+        `${email} is already on "${waitlist.slug}" at #${existingEmail.position} (${existingEmail.status}).`
+      );
+    }
+
+    // Position is unique per waitlist (positions can't collide).
+    const existingPos = await db.query.signups.findFirst({
+      where: and(eq(signups.waitlistId, waitlist.id), eq(signups.position, body.position)),
+    });
+    if (existingPos) {
+      throw Errors.ValidationError(
+        `#${body.position} on "${waitlist.slug}" is already taken by ${existingPos.email}.`
+      );
+    }
+
+    const reserved = waitlist.reservedPositions ?? 0;
+    const withinReserved = body.position < reserved;
+
+    // confirmed/invited members are "real" now; pending keeps a token so they
+    // could still confirm (and gets no welcome — mirrors double-opt-in).
+    const isConfirmed = status === "confirmed" || status === "invited";
+    const confirmedAt = isConfirmed ? new Date() : null;
+    const confirmationToken = isConfirmed ? null : generateToken();
+
+    let newSignup;
+    try {
+      [newSignup] = await db
+        .insert(signups)
+        .values({
+          waitlistId: waitlist.id,
+          email,
+          position: body.position,
+          status,
+          customData,
+          referralSource: body.referralSource ?? "manual",
+          ipAddress: null,
+          userAgent: null,
+          confirmationToken,
+          confirmedAt,
+        })
+        .returning();
+    } catch (err) {
+      // UNIQUE(email)/UNIQUE(position) race between the checks above and insert.
+      throw Errors.ValidationError(
+        `Could not assign #${body.position} to ${email}: ${err instanceof Error ? err.message : "conflict"}`
+      );
+    }
+
+    // Fire the same post-join hooks as a public, confirmed signup. All deferred
+    // off the response path and fail-soft.
+    const emailConfigured = isEmailConfigured(c.env);
+    const wantWelcome = body.sendWelcome ?? true;
+    const wantNotify = body.notify ?? true;
+    const didWelcome = isConfirmed && wantWelcome && emailConfigured;
+    const didNotify = isConfirmed && wantNotify;
+
+    if (didWelcome) {
+      const mctx = adminMailerCtx(c, db);
+      c.executionCtx.waitUntil(
+        (async () => {
+          try {
+            for (const campaign of listJoinCampaignsFor(waitlist.slug)) {
+              const dbRow = await ensureCampaignRow(db, waitlist, campaign);
+              await sendCampaignToSignup(mctx, waitlist, campaign, dbRow, newSignup);
+            }
+          } catch (e) {
+            console.error("[Reserved] welcome campaign failed:", e);
+          }
+        })()
+      );
+    }
+
+    if (didNotify) {
+      c.executionCtx.waitUntil(
+        notifyNewSignup({ env: c.env, baseUrl: getBaseUrl(c) }, waitlist, newSignup).catch((e) =>
+          console.error("[Reserved] notification failed:", e)
+        )
+      );
+    }
+
+    if (waitlist.webhookUrl) {
+      const url = waitlist.webhookUrl;
+      c.executionCtx.waitUntil(
+        fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            event: "signup.created",
+            waitlist: { id: waitlist.id, name: waitlist.name, slug: waitlist.slug },
+            signup: {
+              email: newSignup.email,
+              position: newSignup.position,
+              status: newSignup.status,
+              customData: newSignup.customData,
+              referralSource: newSignup.referralSource,
+              createdAt: newSignup.createdAt,
+            },
+          }),
+        })
+          .then(() => undefined)
+          .catch((e) => console.error("[Reserved] webhook failed:", e))
+      );
+    }
+
+    return c.json({
+      signup: newSignup,
+      withinReserved,
+      hooks: { welcome: didWelcome, notify: didNotify, webhook: !!waitlist.webhookUrl },
+    });
+  })
+
   // Stats
   .get("/waitlists/:id/stats", zValidator("query", statsQuerySchema), async (c) => {
     const { id } = c.req.param();
@@ -717,6 +1012,365 @@ const adminRoutes = new Hono<{ Bindings: Env; Variables: Variables }>()
     });
   })
 
+  // ============ Campaigns (code-defined, top-level) ============
+  // Campaigns live in code (src/campaigns); the DB only holds delivery state.
+  // These endpoints read the code registry and join it to that state.
+
+  // List campaigns with aggregated delivery/engagement stats (across lists).
+  .get("/campaigns", async (c) => {
+    const db = createDb(c.env.DB);
+    const out = [];
+    for (const def of listCampaigns()) {
+      const [s] = await db
+        .select({
+          sent: sql<number>`SUM(CASE WHEN ${emailMessages.status} = 'sent' THEN 1 ELSE 0 END)`,
+          failed: sql<number>`SUM(CASE WHEN ${emailMessages.status} = 'failed' THEN 1 ELSE 0 END)`,
+          undeliverable: sql<number>`SUM(CASE WHEN ${emailMessages.status} = 'undeliverable' THEN 1 ELSE 0 END)`,
+          opened: sql<number>`SUM(CASE WHEN ${emailMessages.firstOpenedAt} IS NOT NULL THEN 1 ELSE 0 END)`,
+          clicked: sql<number>`SUM(CASE WHEN ${emailMessages.firstClickedAt} IS NOT NULL THEN 1 ELSE 0 END)`,
+        })
+        .from(emailMessages)
+        .innerJoin(emailCampaigns, eq(emailMessages.campaignId, emailCampaigns.id))
+        .where(eq(emailCampaigns.key, def.key));
+      out.push({
+        key: def.key,
+        name: def.name,
+        kind: def.kind,
+        subject: def.subject,
+        lists: def.audience.lists,
+        trigger: def.trigger?.type ?? "manual",
+        sent: s?.sent ?? 0,
+        failed: s?.failed ?? 0,
+        undeliverable: s?.undeliverable ?? 0,
+        opened: s?.opened ?? 0,
+        clicked: s?.clicked ?? 0,
+      });
+    }
+    return c.json({ campaigns: out });
+  })
+
+  // One campaign: definition + audience preview (remaining) + stats.
+  .get("/campaigns/:key", async (c) => {
+    const { key } = c.req.param();
+    const db = createDb(c.env.DB);
+    const def = getCampaign(key);
+    if (!def) throw Errors.NotFound("Campaign");
+
+    const { targets, missing } = await resolveCampaignTargets(db, def);
+    const remaining = await remainingFor(db, targets);
+
+    const [stats] = await db
+      .select({
+        sent: sql<number>`SUM(CASE WHEN ${emailMessages.status} = 'sent' THEN 1 ELSE 0 END)`,
+        failed: sql<number>`SUM(CASE WHEN ${emailMessages.status} = 'failed' THEN 1 ELSE 0 END)`,
+        undeliverable: sql<number>`SUM(CASE WHEN ${emailMessages.status} = 'undeliverable' THEN 1 ELSE 0 END)`,
+        opened: sql<number>`SUM(CASE WHEN ${emailMessages.firstOpenedAt} IS NOT NULL THEN 1 ELSE 0 END)`,
+        clicked: sql<number>`SUM(CASE WHEN ${emailMessages.firstClickedAt} IS NOT NULL THEN 1 ELSE 0 END)`,
+      })
+      .from(emailMessages)
+      .innerJoin(emailCampaigns, eq(emailMessages.campaignId, emailCampaigns.id))
+      .where(eq(emailCampaigns.key, key));
+
+    // Unsubscribes attributed to this campaign: distinct messages of this
+    // campaign that have an "unsubscribe" event (from email_events).
+    const [unsubRow] = await db
+      .select({
+        unsubscribed: sql<number>`COUNT(DISTINCT ${emailEvents.messageId})`,
+      })
+      .from(emailEvents)
+      .innerJoin(emailMessages, eq(emailEvents.messageId, emailMessages.id))
+      .innerJoin(emailCampaigns, eq(emailMessages.campaignId, emailCampaigns.id))
+      .where(and(eq(emailCampaigns.key, key), eq(emailEvents.type, "unsubscribe")));
+
+    return c.json({
+      campaign: {
+        key: def.key,
+        name: def.name,
+        kind: def.kind,
+        subject: def.subject,
+        preheader: def.preheader ?? null,
+        lists: def.audience.lists,
+        trigger: def.trigger?.type ?? "manual",
+      },
+      remaining,
+      missingLists: missing,
+      stats: {
+        sent: stats?.sent ?? 0,
+        failed: stats?.failed ?? 0,
+        undeliverable: stats?.undeliverable ?? 0,
+        opened: stats?.opened ?? 0,
+        clicked: stats?.clicked ?? 0,
+        unsubscribed: unsubRow?.unsubscribed ?? 0,
+      },
+    });
+  })
+
+  // Render a campaign to HTML for the dashboard live-preview (an iframe src).
+  // Reuses the exact mailer render path (the campaign's own React Email
+  // template + the shared Layout) with synthetic per-recipient props, themed by
+  // a real waitlist (?waitlist=<slug|id>) so the preview matches production.
+  .get("/campaigns/:key/preview", async (c) => {
+    const { key } = c.req.param();
+    const def = getCampaign(key);
+    if (!def) throw Errors.NotFound("Campaign");
+    const db = createDb(c.env.DB);
+
+    // Prefer an explicit ?waitlist=, else the campaign's first audience list,
+    // else a synthetic stand-in so the preview always renders.
+    const wlParam = c.req.query("waitlist") || def.audience.lists[0] || "";
+    let waitlist = wlParam
+      ? await db.query.waitlists.findFirst({
+          where: or(eq(waitlists.slug, wlParam), eq(waitlists.id, wlParam)),
+        })
+      : undefined;
+    if (!waitlist) {
+      waitlist = {
+        id: "preview",
+        name: def.name || "Your list",
+        slug: wlParam || "your-list",
+        logoUrl: null,
+        primaryColor: "#6366f1",
+      } as Waitlist;
+    }
+
+    const props = sampleProps(waitlist, getBaseUrl(c));
+    const html = await render(React.createElement(def.template, props));
+    return c.html(html);
+  })
+
+  // Send / backfill a campaign to its audience (one batch). Idempotent +
+  // re-runnable: resolves audience.lists → eligible recipients (minus opted-out,
+  // minus already-sent), so a CLI can loop this until `remaining` is 0.
+  .post("/campaigns/:key/send", zValidator("json", sendCampaignSchema), async (c) => {
+    const { key } = c.req.param();
+    const { limit = 20, dryRun = false, signupId, email, test = false } = c.req.valid("json");
+    const db = createDb(c.env.DB);
+
+    const def = getCampaign(key);
+    if (!def) throw Errors.NotFound("Campaign");
+
+    // A test send re-fires past the already-sent guard, so it only makes sense
+    // for a single, explicitly-named recipient — never the whole audience.
+    if (test && !signupId && !email) {
+      throw Errors.ValidationError("A test send requires a single recipient (email or signupId).");
+    }
+
+    const mctx = adminMailerCtx(c, db);
+    const { targets, missing } = await resolveCampaignTargets(db, def);
+
+    // Single recipient (resend/test), located across the campaign's lists.
+    if (signupId || email) {
+      const needle = email ? normalizeEmail(email) : null;
+      for (const t of targets) {
+        const where = signupId
+          ? and(eq(signups.id, signupId), eq(signups.waitlistId, t.waitlist.id))
+          : and(eq(signups.email, needle!), eq(signups.waitlistId, t.waitlist.id));
+        const s = await db.query.signups.findFirst({ where });
+        if (!s) continue;
+        if (dryRun) {
+          return c.json({
+            campaign: key,
+            dryRun: true,
+            target: { position: s.position, email: s.email, list: t.waitlist.slug },
+          });
+        }
+        const outcome = test
+          ? await sendCampaignTest(mctx, t.waitlist, def, s)
+          : await sendCampaignToSignup(mctx, t.waitlist, def, t.dbCampaign, s);
+        return c.json({
+          campaign: key,
+          test: test || undefined,
+          processed: 1,
+          sent: outcome.status === "sent" ? 1 : 0,
+          skipped: outcome.status === "skipped" ? 1 : 0,
+          failed: outcome.status === "failed" ? 1 : 0,
+          outcome,
+        });
+      }
+      throw Errors.SignupNotFound();
+    }
+
+    const remainingBefore = await remainingFor(db, targets);
+
+    if (dryRun) {
+      const sample: { position: number; email: string; list: string }[] = [];
+      for (const t of targets) {
+        if (sample.length >= 10) break;
+        const rows = await db
+          .select({ position: signups.position, email: signups.email })
+          .from(signups)
+          .where(eligibleFor(t.waitlist.id, t.dbCampaign.id))
+          .orderBy(asc(signups.position))
+          .limit(10 - sample.length);
+        sample.push(...rows.map((r) => ({ ...r, list: t.waitlist.slug })));
+      }
+      return c.json({
+        campaign: key,
+        dryRun: true,
+        remaining: remainingBefore,
+        batchLimit: limit,
+        missingLists: missing,
+        sample,
+      });
+    }
+
+    let sent = 0;
+    let failed = 0;
+    let skipped = 0;
+    let rateLimited = false;
+    let fatal: string | undefined; // a global config/payload error → stop, needs operator
+    let budget = limit;
+    const errors: { position: number; error: string }[] = [];
+
+    // Drain each target list in turn, up to the shared batch budget. Throttle /
+    // global-config errors abort the whole batch (every remaining send fails
+    // identically); recipient-specific errors just continue.
+    outer: for (const t of targets) {
+      if (budget <= 0) break;
+      const batch = await db
+        .select()
+        .from(signups)
+        .where(eligibleFor(t.waitlist.id, t.dbCampaign.id))
+        .orderBy(asc(signups.position))
+        .limit(budget);
+      for (const s of batch) {
+        const outcome = await sendCampaignToSignup(mctx, t.waitlist, def, t.dbCampaign, s);
+        budget--;
+        if (outcome.status === "sent") sent++;
+        else if (outcome.status === "skipped") skipped++;
+        else {
+          failed++;
+          errors.push({ position: s.position, error: outcome.error });
+          const code = outcome.code;
+          if (code && THROTTLE_ERROR_CODES.has(code)) {
+            rateLimited = true;
+            break outer;
+          }
+          if (code && FATAL_BATCH_ERROR_CODES.has(code)) {
+            fatal = outcome.error;
+            break outer;
+          }
+        }
+      }
+    }
+
+    const remaining = await remainingFor(db, targets);
+    return c.json({
+      campaign: key,
+      eligibleBefore: remainingBefore,
+      processed: sent + failed + skipped,
+      sent,
+      failed,
+      skipped,
+      rateLimited,
+      ...(fatal ? { fatal } : {}),
+      remaining,
+      missingLists: missing,
+      errors: errors.slice(0, 10),
+    });
+  })
+
+  // Per-recipient delivery log for a campaign (across its lists).
+  .get("/campaigns/:key/messages", zValidator("query", messagesQuerySchema), async (c) => {
+    const { key } = c.req.param();
+    const query = c.req.valid("query");
+    const db = createDb(c.env.DB);
+
+    const page = Math.max(1, parseInt(query.page || "1"));
+    const limit = Math.min(200, Math.max(1, parseInt(query.limit || "50")));
+
+    const [{ total }] = await db
+      .select({ total: count() })
+      .from(emailMessages)
+      .innerJoin(emailCampaigns, eq(emailCampaigns.id, emailMessages.campaignId))
+      .where(eq(emailCampaigns.key, key));
+
+    const rows = await db
+      .select({
+        id: emailMessages.id,
+        toEmail: emailMessages.toEmail,
+        position: signups.position,
+        list: waitlists.slug,
+        subject: emailMessages.subject,
+        status: emailMessages.status,
+        error: emailMessages.error,
+        sentAt: emailMessages.sentAt,
+        firstOpenedAt: emailMessages.firstOpenedAt,
+        openCount: emailMessages.openCount,
+        firstClickedAt: emailMessages.firstClickedAt,
+        clickCount: emailMessages.clickCount,
+      })
+      .from(emailMessages)
+      .innerJoin(emailCampaigns, eq(emailCampaigns.id, emailMessages.campaignId))
+      .leftJoin(signups, eq(signups.id, emailMessages.signupId))
+      .leftJoin(waitlists, eq(waitlists.id, emailMessages.waitlistId))
+      .where(eq(emailCampaigns.key, key))
+      // id tiebreaks createdAt — a bulk send stamps many rows in the same
+      // second, and without a stable secondary key offset paging would skip or
+      // repeat rows across pages.
+      .orderBy(desc(emailMessages.createdAt), desc(emailMessages.id))
+      .limit(limit)
+      .offset((page - 1) * limit);
+
+    return c.json({
+      messages: rows,
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    });
+  })
+
+  // Per-recipient message log (who got what, opens/clicks). Powers the
+  // "what emails have we sent this person" view.
+  .get("/waitlists/:id/messages", zValidator("query", messagesQuerySchema), async (c) => {
+    const { id } = c.req.param();
+    const query = c.req.valid("query");
+    const db = createDb(c.env.DB);
+
+    const page = Math.max(1, parseInt(query.page || "1"));
+    const limit = Math.min(200, Math.max(1, parseInt(query.limit || "50")));
+
+    const conditions = [eq(emailMessages.waitlistId, id)];
+    if (query.campaign) {
+      const campaign = await db.query.emailCampaigns.findFirst({
+        where: and(eq(emailCampaigns.waitlistId, id), eq(emailCampaigns.key, query.campaign)),
+      });
+      if (!campaign) throw Errors.NotFound("Campaign");
+      conditions.push(eq(emailMessages.campaignId, campaign.id));
+    }
+
+    const [{ total }] = await db
+      .select({ total: count() })
+      .from(emailMessages)
+      .where(and(...conditions));
+
+    const rows = await db
+      .select({
+        id: emailMessages.id,
+        toEmail: emailMessages.toEmail,
+        position: signups.position,
+        campaignKey: emailCampaigns.key,
+        subject: emailMessages.subject,
+        status: emailMessages.status,
+        error: emailMessages.error,
+        sentAt: emailMessages.sentAt,
+        firstOpenedAt: emailMessages.firstOpenedAt,
+        openCount: emailMessages.openCount,
+        firstClickedAt: emailMessages.firstClickedAt,
+        clickCount: emailMessages.clickCount,
+      })
+      .from(emailMessages)
+      .leftJoin(signups, eq(signups.id, emailMessages.signupId))
+      .leftJoin(emailCampaigns, eq(emailCampaigns.id, emailMessages.campaignId))
+      .where(and(...conditions))
+      .orderBy(desc(emailMessages.createdAt))
+      .limit(limit)
+      .offset((page - 1) * limit);
+
+    return c.json({
+      messages: rows,
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    });
+  })
+
   // Email Preview
   .get("/waitlists/:id/emails/:template/preview", async (c) => {
     const { id, template } = c.req.param();
@@ -730,7 +1384,9 @@ const adminRoutes = new Hono<{ Bindings: Env; Variables: Variables }>()
       throw Errors.WaitlistNotFound();
     }
 
-    const validTemplates = ["confirmation", "welcome", "admin-notification"];
+    // Transactional templates only. Marketing/announcement campaigns preview
+    // via GET /api/admin/campaigns/:key/preview (their own React Email render).
+    const validTemplates = ["confirmation", "admin-notification"];
     if (!validTemplates.includes(template)) {
       throw Errors.NotFound("Email template");
     }
@@ -739,7 +1395,7 @@ const adminRoutes = new Hono<{ Bindings: Env; Variables: Variables }>()
     const position = parseInt(c.req.query("position") || "47");
 
     const html = await renderEmailPreview(
-      template as "confirmation" | "welcome" | "admin-notification",
+      template as "confirmation" | "admin-notification",
       waitlist,
       { email, position },
       getBaseUrl(c)
