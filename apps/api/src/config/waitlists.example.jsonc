@@ -1,0 +1,76 @@
+// ─────────────────────────────────────────────────────────────────────────
+// Per-waitlist config — file-code-git, not the DB, not a UI.
+//
+// This is the FILE layer of 0list's config: per-list sender identity, the email
+// transport chain, and operator notifications. It's a JSONC map keyed by
+// waitlist slug. Structure and non-secret values live here in plaintext (with
+// comments); SECRET values are stored ENCRYPTED in this same file as
+// `enc:v1:…` ciphertext, unlocked at runtime by one CONFIG_SECRET_KEY.
+//
+// SETUP
+//   1.  cp waitlists.example.jsonc waitlists.jsonc     (the real file is gitignored)
+//   2.  0list config keygen                            (make the key, once)
+//   3.  add CONFIG_SECRET_KEY=… to apps/api/.dev.vars  (local)
+//       wrangler secret put CONFIG_SECRET_KEY          (production — same value)
+//   4.  edit waitlists.jsonc in plaintext, then:
+//       0list config seal      → encrypts every secret value in place (idempotent)
+//       0list config check     → fails if any secret is still plaintext (pre-commit)
+//
+// Anything you don't set falls back to the global wrangler [vars] defaults
+// (EMAIL_FROM, EMAIL_FROM_NAME, …). An unknown slug just uses those defaults.
+// ─────────────────────────────────────────────────────────────────────────
+{
+  // The key is the waitlist SLUG (matches the DB row's slug).
+  "acme": {
+    // Who mail comes from. `from` must be a VERIFIED sender on your Cloudflare
+    // Email Sending domain (e.g. an address on mail.acme.com).
+    "identity": {
+      "from": "hello@mail.acme.com",
+      "fromName": "Acme",
+      "replyTo": "team@acme.com",
+      "pageUrl": "https://acme.com/waitlist",
+      // Shown in every email footer (CAN-SPAM). A real postal address.
+      "postalAddress": "Acme Inc, 123 Example St, San Francisco, CA 94105"
+    },
+
+    // Operator notifications on each new signup. Both off by default.
+    "notifications": {
+      "adminEmail": {
+        "enabled": false,
+        "to": ["ops@acme.com"]
+      },
+      "discord": {
+        "enabled": false,
+        // SECRET — a Discord channel webhook URL. Put the real URL here in
+        // plaintext, then run `0list config seal` to turn it into enc:v1:…
+        "webhookUrl": "https://discord.com/api/webhooks/REPLACE/ME"
+      }
+    },
+
+    // How mail physically leaves. `order` is the failover chain, primary first.
+    // A transport is only tried if its credentials are present. cloudflare needs
+    // only the EMAIL worker binding; smtp/gmail need the blocks below.
+    "transport": {
+      "order": ["cloudflare"],
+      "failover": true
+
+      // Optional SMTP backup (e.g. Amazon SES or a Workspace relay). `password`
+      // is a SECRET — seal it.
+      // "smtp": {
+      //   "host": "email-smtp.us-east-1.amazonaws.com",
+      //   "port": 587,
+      //   "username": "AKIA_SES_SMTP_USERNAME",
+      //   "password": "SES_SMTP_PASSWORD"
+      // },
+
+      // Optional Gmail API transport (last resort). clientSecret + refreshToken
+      // are SECRETS — seal them.
+      // "gmail": {
+      //   "clientId": "xxxx.apps.googleusercontent.com",
+      //   "clientSecret": "GOCSPX-xxxx",
+      //   "refreshToken": "1//xxxx",
+      //   "sender": "hello@acme.com"
+      // }
+    }
+  }
+}
