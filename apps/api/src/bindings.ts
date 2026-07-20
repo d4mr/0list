@@ -24,6 +24,10 @@ export interface Env {
   // D1 Database
   DB: D1Database;
 
+  // Static assets (the built SPA). Used by the SPA fallback in index.tsx to
+  // serve index.html for client-side routes.
+  ASSETS: Fetcher;
+
   // Cloudflare Email Sending binding (optional — sends fail gracefully if unset).
   EMAIL?: EmailSendBinding;
 

@@ -12,8 +12,10 @@ globs = ["**/*.jsonc"]
 fallthrough = true
 
 # Static assets (the built React admin at apps/web → copied into public/).
+# The ASSETS binding lets the worker serve index.html for SPA client routes.
 [assets]
 directory = "public"
+binding = "ASSETS"
 not_found_handling = "single-page-application"
 
 # D1 Database — UPDATE database_id after: wrangler d1 create 0list-db

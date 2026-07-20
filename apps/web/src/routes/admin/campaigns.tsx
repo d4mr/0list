@@ -25,8 +25,8 @@ export function CampaignsPage() {
       <div className="mb-6">
         <h1 className="text-2xl font-semibold tracking-tight">Campaigns</h1>
         <p className="text-sm text-muted-foreground">
-          Defined in code (<code className="text-xs">apps/api/src/campaigns</code>). Authored, validated,
-          and sent from the CLI; tracked here.
+          Email templates live in code (<code className="text-xs">apps/api/src/campaigns</code>).
+          Preview, send a test, and launch them here — no deploy needed once the template exists.
         </p>
       </div>
 
@@ -44,8 +44,8 @@ export function CampaignsPage() {
           />
           <p className="text-sm font-medium">No campaigns defined</p>
           <p className="mt-1 text-sm text-muted-foreground">
-            Add one under <code className="text-xs">apps/api/src/campaigns</code>, then run{" "}
-            <code className="text-xs">0list campaign check</code>.
+            Copy <code className="text-xs">apps/api/src/campaigns/_sample</code>, register it in{" "}
+            <code className="text-xs">campaigns/index.ts</code>, and deploy.
           </p>
         </div>
       ) : campaigns ? (

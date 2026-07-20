@@ -86,9 +86,12 @@ app.notFound(async (c) => {
       404
     );
   }
-  // For non-API routes, let the static asset handler serve index.html
-  // This enables client-side routing for the React SPA
-  return c.notFound();
+  // Non-API route → serve the SPA. The assets handler (not_found_handling =
+  // "single-page-application") returns index.html for unmatched paths. We
+  // re-wrap it in a fresh Response so logger/secureHeaders can still run.
+  // (NB: never `c.notFound()` here — that re-enters this handler and recurses.)
+  const res = await c.env.ASSETS.fetch(c.req.raw);
+  return new Response(res.body, res);
 });
 
 // Export app type for RPC client
