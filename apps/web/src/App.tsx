@@ -9,6 +9,8 @@ import { useDelayedLoading } from "@/lib/hooks";
 import { LoginPage } from "@/routes/admin/login";
 import { AdminLayout } from "@/routes/admin/layout";
 import { DashboardPage } from "@/routes/admin/dashboard";
+import { CampaignsPage } from "@/routes/admin/campaigns";
+import { CampaignDetailPage } from "@/routes/admin/campaigns/[key]";
 import { WaitlistDetailLayout } from "@/routes/admin/waitlists/[id]/layout";
 import { WaitlistSignupsPage } from "@/routes/admin/waitlists/[id]/signups";
 import { WaitlistSettingsPage } from "@/routes/admin/waitlists/[id]/settings";
@@ -88,6 +90,8 @@ export function App() {
             }
           >
             <Route index element={<DashboardPage />} />
+            <Route path="campaigns" element={<CampaignsPage />} />
+            <Route path="campaigns/:key" element={<CampaignDetailPage />} />
             <Route path="waitlists/:id" element={<WaitlistDetailLayout />}>
               <Route index element={<Navigate to="signups" replace />} />
               <Route path="signups" element={<WaitlistSignupsPage />} />

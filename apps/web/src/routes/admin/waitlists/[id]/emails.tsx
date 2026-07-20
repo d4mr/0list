@@ -36,13 +36,6 @@ const TEMPLATES = [
     defaultSubject: "Confirm your spot on the waitlist",
   },
   {
-    id: "welcome",
-    name: "Welcome",
-    description: "Sent after email confirmation",
-    subjectField: "emailSubjectWelcome" as const,
-    defaultSubject: "You're on the waitlist!",
-  },
-  {
     id: "admin-notification",
     name: "Admin Notification",
     description: "Sent to admin on new signups",
@@ -51,7 +44,10 @@ const TEMPLATES = [
   },
 ] as const;
 
-type SubjectField = "emailSubjectConfirmation" | "emailSubjectWelcome";
+// The welcome + any marketing/announcement emails are CODE CAMPAIGNS — see the
+// Campaigns section (list / preview / send-test / launch / stats).
+
+type SubjectField = "emailSubjectConfirmation";
 
 function getSubjectLine(
   template: typeof TEMPLATES[number] | undefined,
@@ -63,8 +59,6 @@ function getSubjectLine(
   switch (template.id) {
     case "confirmation":
       return waitlist.emailSubjectConfirmation || template.defaultSubject || "Confirm your spot on the waitlist";
-    case "welcome":
-      return waitlist.emailSubjectWelcome || template.defaultSubject || "You're on the waitlist!";
     case "admin-notification":
       return `New signup #${sampleData.position}: ${sampleData.email}`;
   }

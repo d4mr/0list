@@ -1,4 +1,4 @@
-import { Outlet, Link } from "react-router-dom";
+import { Outlet, Link, NavLink } from "react-router-dom";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   MoonIcon,
@@ -8,8 +8,9 @@ import {
 } from "@/components/ui/icon";
 import { Alert02Icon } from "@hugeicons/core-free-icons";
 import { useTheme } from "@/components/theme-provider";
-import { useAuth } from "@/lib/queries";
+import { useAuth, useConfig } from "@/lib/queries";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { DemoModeBanner } from "@/components/demo-mode";
 import {
   DropdownMenu,
@@ -29,9 +30,10 @@ import {
 export function AdminLayout() {
   const { theme, setTheme } = useTheme();
   const { data: authData } = useAuth();
+  const { data: configData } = useConfig();
   const userEmail = authData?.user?.email;
   const cfAccessConfigured = authData?.cfAccessConfigured ?? false;
-  const isDemoMode = authData?.demoMode ?? false;
+  const isDemoMode = configData?.demoMode ?? false;
 
   return (
     <div className="min-h-screen bg-background">
@@ -42,11 +44,42 @@ export function AdminLayout() {
       <header className="sticky top-0 z-50 border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
         <div className="container max-w-6xl mx-auto">
           <div className="flex h-14 items-center justify-between px-4 sm:px-6">
-            {/* Logo */}
-            <Link to="/admin" className="flex items-center gap-2">
-              <img src="/favicon.svg" alt="0list" className="h-7 w-7" />
-              <span className="text-base font-semibold tracking-tight">0list</span>
-            </Link>
+            {/* Logo + primary nav */}
+            <div className="flex items-center gap-6">
+              <Link to="/admin" className="flex items-center gap-2">
+                <img src="/favicon.svg" alt="0list" className="h-7 w-7" />
+                <span className="text-base font-semibold tracking-tight">0list</span>
+              </Link>
+              <nav className="flex items-center gap-1 text-sm">
+                <NavLink
+                  to="/admin"
+                  end
+                  className={({ isActive }) =>
+                    cn(
+                      "rounded-md px-3 py-1.5 transition-colors",
+                      isActive
+                        ? "bg-accent font-medium text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    )
+                  }
+                >
+                  Dashboard
+                </NavLink>
+                <NavLink
+                  to="/admin/campaigns"
+                  className={({ isActive }) =>
+                    cn(
+                      "rounded-md px-3 py-1.5 transition-colors",
+                      isActive
+                        ? "bg-accent font-medium text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    )
+                  }
+                >
+                  Campaigns
+                </NavLink>
+              </nav>
+            </div>
 
             {/* Right side */}
             <div className="flex items-center gap-1">

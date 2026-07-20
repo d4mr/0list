@@ -23,6 +23,9 @@ export const queryKeys = {
   stats: (waitlistId: string, params?: StatsParams) =>
     ["waitlists", waitlistId, "stats", params] as const,
   dashboardStats: (params?: StatsParams) => ["dashboard", "stats", params] as const,
+  campaigns: ["campaigns"] as const,
+  campaign: (key: string) => ["campaigns", key] as const,
+  campaignMessages: (key: string) => ["campaigns", key, "messages"] as const,
 };
 
 // ============ Types ============
@@ -329,6 +332,151 @@ export function dashboardStatsQueryOptions(params: StatsParams = {}) {
 
 export function useDashboardStats(params: StatsParams = {}) {
   return useQuery(dashboardStatsQueryOptions(params));
+}
+
+// ============ Campaigns ============
+// Campaigns are defined in code; these read the top-level admin campaign API.
+// Raw fetch (not the Hono RPC client) — robust against RPC type inference and
+// fully typed via the response interfaces below.
+const ADMIN_BASE = "/api/admin";
+
+async function adminGet<T>(path: string): Promise<T> {
+  const res = await fetch(`${ADMIN_BASE}/${path}`, { credentials: "include" });
+  return handleResponse<T>(res);
+}
+
+async function adminPost<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${ADMIN_BASE}/${path}`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return handleResponse<T>(res);
+}
+
+export type CampaignKind = "transactional" | "bulk";
+
+export interface CampaignSummary {
+  key: string;
+  name: string;
+  kind: CampaignKind;
+  subject: string;
+  lists: string[];
+  trigger: string;
+  sent: number;
+  failed: number;
+  undeliverable: number;
+  opened: number;
+  clicked: number;
+}
+
+export interface CampaignDetail {
+  campaign: {
+    key: string;
+    name: string;
+    kind: CampaignKind;
+    subject: string;
+    preheader: string | null;
+    lists: string[];
+    trigger: string;
+  };
+  remaining: number;
+  missingLists: string[];
+  stats: {
+    sent: number;
+    failed: number;
+    undeliverable: number;
+    opened: number;
+    clicked: number;
+    unsubscribed: number;
+  };
+}
+
+/** Absolute URL for the campaign live-preview iframe (server-rendered HTML). */
+export function getCampaignPreviewUrl(key: string, waitlist?: string): string {
+  const q = waitlist ? `?waitlist=${encodeURIComponent(waitlist)}` : "";
+  return `/api/admin/campaigns/${encodeURIComponent(key)}/preview${q}`;
+}
+
+export interface CampaignMessage {
+  id: string;
+  toEmail: string;
+  position: number | null;
+  list: string | null;
+  subject: string;
+  status: "pending" | "sent" | "failed" | "undeliverable";
+  error: string | null;
+  sentAt: string | null;
+  firstOpenedAt: string | null;
+  openCount: number;
+  firstClickedAt: string | null;
+  clickCount: number;
+}
+
+export interface SendBody {
+  limit?: number;
+  dryRun?: boolean;
+  signupId?: string;
+  email?: string;
+}
+
+export interface SendResult {
+  campaign: string;
+  // batch
+  eligibleBefore?: number;
+  processed?: number;
+  sent?: number;
+  failed?: number;
+  skipped?: number;
+  rateLimited?: boolean;
+  fatal?: string;
+  remaining?: number;
+  missingLists?: string[];
+  errors?: { position: number; error: string }[];
+  // dryRun
+  dryRun?: boolean;
+  batchLimit?: number;
+  sample?: { position: number; email: string; list: string }[];
+  // single recipient
+  outcome?: { status: string; reason?: string; error?: string; code?: string };
+  target?: { position: number; email: string; list: string };
+}
+
+export function useCampaigns() {
+  return useQuery({
+    queryKey: queryKeys.campaigns,
+    queryFn: () => adminGet<{ campaigns: CampaignSummary[] }>("campaigns"),
+  });
+}
+
+export function useCampaign(key: string) {
+  return useQuery({
+    queryKey: queryKeys.campaign(key),
+    queryFn: () => adminGet<CampaignDetail>(`campaigns/${encodeURIComponent(key)}`),
+    enabled: !!key,
+  });
+}
+
+export function useCampaignMessages(key: string, page = 1, limit = 50) {
+  return useQuery({
+    queryKey: [...queryKeys.campaignMessages(key), page, limit],
+    queryFn: () =>
+      adminGet<{ messages: CampaignMessage[]; pagination: Pagination }>(
+        `campaigns/${encodeURIComponent(key)}/messages?page=${page}&limit=${limit}`
+      ),
+    enabled: !!key,
+    placeholderData: keepPreviousData, // hold the current page while the next loads
+  });
+}
+
+/** Send one batch (or a single recipient / dry-run). The page orchestrates the
+ *  batch loop and invalidation; this just posts once. */
+export function useSendCampaign() {
+  return useMutation({
+    mutationFn: ({ key, body }: { key: string; body: SendBody }) =>
+      adminPost<SendResult>(`campaigns/${encodeURIComponent(key)}/send`, body),
+  });
 }
 
 // ============ Export URL Helper ============
