@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { useAuth } from "@/lib/queries";
 import { useDelayedLoading } from "@/lib/hooks";
 import { Navigate } from "react-router-dom";
@@ -9,6 +10,23 @@ import { LinkSquare02Icon, ShieldKeyIcon } from "@hugeicons/core-free-icons";
 export function LoginPage() {
   const { data: auth, isLoading } = useAuth();
   const showLoading = useDelayedLoading(isLoading);
+
+  // Edge Access intercepted the status probe: Access is live and there is no
+  // session. Only a full document navigation can reach the Access login page,
+  // so hand the browser over instead of rendering anything.
+  useEffect(() => {
+    if (auth?.edgeIntercepted) {
+      window.location.href = "/admin";
+    }
+  }, [auth?.edgeIntercepted]);
+
+  if (auth?.edgeIntercepted) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-background">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-muted-foreground/20 border-t-muted-foreground/60" />
+      </div>
+    );
+  }
 
   // If authenticated, redirect to admin
   if (auth?.authenticated) {

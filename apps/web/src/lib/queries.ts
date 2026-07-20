@@ -117,6 +117,9 @@ export interface AuthResponse {
   user?: { email: string };
   cfAccessConfigured: boolean;
   transactionalEmailEnabled: boolean;
+  /** Client-side only: the edge Access app intercepted the status probe,
+   * meaning Access is active but there is no Access session yet. */
+  edgeIntercepted?: boolean;
 }
 
 export interface ConfigResponse {
@@ -143,8 +146,24 @@ export function useConfig() {
 
 export const authQueryOptions = queryOptions({
   queryKey: queryKeys.auth,
-  queryFn: async () => {
-    const res = await api.admin.auth.$get();
+  queryFn: async (): Promise<AuthResponse> => {
+    // Plain fetch with redirect: "manual" instead of the RPC client: when an
+    // edge Access app fronts /api/admin/*, this request 302s to the Access
+    // login page. Following that redirect cross-origin makes fetch throw,
+    // which is indistinguishable from "Access not configured". An opaque
+    // redirect here means Access is active and there is no session yet.
+    const res = await fetch("/api/admin/auth", {
+      credentials: "include",
+      redirect: "manual",
+    });
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      return {
+        authenticated: false,
+        cfAccessConfigured: true,
+        transactionalEmailEnabled: false,
+        edgeIntercepted: true,
+      };
+    }
     return handleResponse<AuthResponse>(res);
   },
   staleTime: 5 * 60 * 1000, // 5 minutes
