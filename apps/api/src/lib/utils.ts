@@ -53,6 +53,26 @@ export function getBaseUrl<E extends HasEnvBindings>(c: Context<E>): string {
 }
 
 /**
+ * Pull a display name out of a signup's custom fields. Waitlists name the
+ * field differently, so check the common keys. Returns null when there's
+ * nothing usable. `firstNameOnly` returns just the first token (for greetings).
+ */
+export function customFieldName(
+  customData: Record<string, string> | null | undefined,
+  firstNameOnly = false
+): string | null {
+  if (!customData) return null;
+  for (const key of ["name", "fullName", "full_name", "firstName", "first_name"]) {
+    const v = customData[key];
+    if (typeof v === "string" && v.trim()) {
+      const full = v.trim();
+      return firstNameOnly ? full.split(/\s+/)[0] : full;
+    }
+  }
+  return null;
+}
+
+/**
  * Slugify a string
  */
 export function slugify(str: string): string {

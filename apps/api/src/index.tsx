@@ -7,6 +7,8 @@ import { AppError } from "./lib/errors";
 import { demoModeGuard, isDemoMode } from "./middleware/demo-mode";
 import publicRoutes from "./api/public";
 import adminRoutes from "./api/admin";
+import trackRoutes from "./api/track";
+import unsubRoutes from "./api/unsub";
 
 // Create app with proper typing
 const app = new Hono<{ Bindings: Env; Variables: Variables }>()
@@ -32,6 +34,12 @@ const app = new Hono<{ Bindings: Env; Variables: Variables }>()
     });
   })
   .route("/api/w", publicRoutes)
+  // Open/click tracking (/api/t) and unsubscribe (/api/u) are public and sit
+  // OUTSIDE the admin auth wall and the demo-mode write guard — they're hit by
+  // mail clients and link scanners, not browsers we control. The signed token
+  // IS the capability.
+  .route("/api/t", trackRoutes)
+  .route("/api/u", unsubRoutes)
   .route("/api/admin", adminRoutes);
 
 // Error handler
