@@ -82,6 +82,21 @@ export const signupRateLimit = rateLimit({
 });
 
 /**
+ * Lookup rate limit — 20 lookups per IP per 10 min. Lookup is an
+ * authenticated-feeling primitive (recover-by-email) so it leaks email
+ * existence the same way signup does, but at a friendlier rate-limit so
+ * a real returning user isn't punished for typos.
+ */
+export const lookupRateLimit = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  keyGenerator: (c) => {
+    const ip = getClientIp(c) || "unknown";
+    return `lookup:${ip}`;
+  },
+});
+
+/**
  * API rate limit - 100 requests per IP per minute
  */
 export const apiRateLimit = rateLimit({
