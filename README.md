@@ -86,7 +86,11 @@ Most waitlist solutions are SaaS products that charge per signup, lock you into 
 
 - **Double opt-in** — Optional email confirmation to verify signups
 - **Custom templates** — Fully customizable email templates with React Email
-- **Resend integration** — Transactional emails via Resend (or bring your own provider)
+- **Transport chain** — Cloudflare Email Sending, SMTP (works with Amazon SES), or the Gmail API, with config-driven failover (see `apps/api/EMAIL.md`)
+- **Campaigns** — Code-defined React Email campaigns with a no-code lifecycle: preview, test-send, idempotent batched launch, and stats from the dashboard or CLI (see `apps/api/CAMPAIGNS.md`)
+- **Tracking & unsubscribe** — Self-hosted open/click tracking and one-click unsubscribe with List-Unsubscribe headers
+- **Sealed config** — Per-list identity/transport/notification config in versioned JSONC; secrets encrypted in place (`enc:v1:`), unlocked by a single worker secret (see `apps/api/CONFIG.md`)
+- **Discord notifications** — Per-list signup pings via webhook
 - **REST API** — Full API for custom integrations and workflows
 
 ### Security
@@ -167,7 +171,7 @@ bun run deploy
 - **Backend**: [Hono](https://hono.dev/)
 - **Frontend**: [React](https://react.dev/) + [Vite](https://vitejs.dev/)
 - **ORM**: [Drizzle](https://orm.drizzle.team/)
-- **Emails**: [React Email](https://react.email/) + [Resend](https://resend.com/)
+- **Emails**: [React Email](https://react.email/) over Cloudflare Email Sending / SMTP (SES-compatible) / Gmail API
 - **Marketing**: [Astro](https://astro.build/)
 
 ## Contributing
