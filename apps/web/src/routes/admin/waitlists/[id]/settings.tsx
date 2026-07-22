@@ -621,17 +621,11 @@ function NotificationSettings({
   onUpdate,
   isPending,
 }: SettingsSectionProps) {
-  const [notifyOnSignup, setNotifyOnSignup] = useState(
-    waitlist.notifyOnSignup ?? true
-  );
-  const [notifyEmail, setNotifyEmail] = useState(waitlist.notifyEmail || "");
   const [webhookUrl, setWebhookUrl] = useState(waitlist.webhookUrl || "");
 
   const handleSave = () => {
     onUpdate(
       {
-        notifyOnSignup,
-        notifyEmail: notifyEmail || undefined,
         webhookUrl: webhookUrl || undefined,
       },
       "Notification settings saved"
@@ -643,41 +637,11 @@ function NotificationSettings({
       <CardHeader>
         <CardTitle>Notifications</CardTitle>
         <CardDescription>
-          Get notified when someone joins your waitlist. Connect to Slack,
-          Discord, or any webhook-compatible service.
+          Get a webhook POST when someone joins. Admin email + Discord
+          notifications are configured in code (config/waitlists.json).
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex items-start justify-between gap-4 rounded-lg border border-border p-4">
-          <div className="space-y-1">
-            <Label className="font-medium">Email notifications</Label>
-            <p className="text-sm text-muted-foreground">
-              Receive an email notification for each new signup.
-            </p>
-          </div>
-          <Switch
-            checked={notifyOnSignup}
-            onCheckedChange={setNotifyOnSignup}
-          />
-        </div>
-        {notifyOnSignup && (
-          <div className="space-y-2">
-            <Label htmlFor="notifyEmail">Notification email</Label>
-            <Input
-              id="notifyEmail"
-              type="email"
-              value={notifyEmail}
-              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                setNotifyEmail(e.target.value)
-              }
-              placeholder="admin@example.com"
-            />
-            <p className="text-xs text-muted-foreground">
-              Leave empty to use the Cloudflare Access authenticated email.
-            </p>
-          </div>
-        )}
-        <Separator />
         <div className="space-y-2">
           <div className="flex items-center gap-2">
             <Label htmlFor="webhookUrl">Webhook URL</Label>

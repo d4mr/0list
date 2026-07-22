@@ -4,6 +4,7 @@ import { z } from "zod";
 import { eq, and, sql } from "drizzle-orm";
 import type { Env } from "../bindings";
 import { createDb, waitlists, signups } from "../db";
+import type { Waitlist, Signup } from "../db/schema";
 import { Errors } from "../lib/errors";
 import {
   generateToken,
@@ -12,20 +13,80 @@ import {
   getClientIp,
   getBaseUrl,
 } from "../lib/utils";
-import { signupRateLimit } from "../middleware/rate-limit";
+import { hasValidTld, suggestEmail } from "../lib/email-typo";
+import { signupRateLimit, lookupRateLimit } from "../middleware/rate-limit";
+import { sendConfirmationEmail, isEmailConfigured } from "../emails/send";
 import {
-  sendConfirmationEmail,
-  sendWelcomeEmail,
-  sendAdminNotificationEmail,
-  isEmailConfigured,
-} from "../emails/send";
+  ensureCampaignRow,
+  sendCampaignToSignup,
+  listJoinCampaignsFor,
+  type MailerContext,
+} from "../emails/mailer";
+import { notifyNewSignup } from "../notify";
 import type { Context, Next } from "hono";
+
+// Build a mailer context bound to this request. `defer` routes deferred
+// work (analytics, etc.) through waitUntil so it survives past the response.
+function mailerCtx(c: Context<{ Bindings: Env }>, db: ReturnType<typeof createDb>): MailerContext {
+  return {
+    env: c.env,
+    db,
+    baseUrl: getBaseUrl(c),
+    defer: (p) => c.executionCtx.waitUntil(p.catch(() => {})),
+  };
+}
+
+// Fire the welcome campaign to a fresh signup without blocking the
+// response. ensureWelcomeCampaign + sendCampaignToSignup are idempotent
+// (UNIQUE(signup, campaign)), so a double-submit can never double-send.
+function deferWelcome(
+  c: Context<{ Bindings: Env }>,
+  db: ReturnType<typeof createDb>,
+  waitlist: Waitlist,
+  signup: Signup
+): void {
+  c.executionCtx.waitUntil(
+    (async () => {
+      try {
+        const ctx = mailerCtx(c, db);
+        // Every code campaign that auto-sends on join to THIS list (welcome is
+        // one). Each is idempotent (UNIQUE(signup, campaign)) → never double.
+        for (const campaign of listJoinCampaignsFor(waitlist.slug)) {
+          const dbRow = await ensureCampaignRow(db, waitlist, campaign);
+          await sendCampaignToSignup(ctx, waitlist, campaign, dbRow, signup);
+        }
+      } catch (err) {
+        console.error("[Signup] list-join campaigns failed:", err);
+      }
+    })()
+  );
+}
+
+// Fire operator notifications (admin email + Discord) for a new signup,
+// off the response path. Config-driven (config/waitlists.json) and fail-soft.
+function deferNotify(
+  c: Context<{ Bindings: Env }>,
+  waitlist: Waitlist,
+  signup: Signup
+): void {
+  c.executionCtx.waitUntil(
+    notifyNewSignup({ env: c.env, baseUrl: getBaseUrl(c) }, waitlist, signup).catch((err) =>
+      console.error("[Signup] notifications failed:", err)
+    )
+  );
+}
 
 // Schema for signup
 const signupSchema = z.object({
   email: z.string().email(),
   customData: z.record(z.string(), z.string()).optional(),
   referralSource: z.string().optional(),
+});
+
+// Schema for position lookup (a returning user retrieves their spot). Body-only
+// so the email never lands in URL/referer/access logs.
+const lookupSchema = z.object({
+  email: z.string().email(),
 });
 
 // Check if origin matches allowed patterns
@@ -140,6 +201,18 @@ const publicRoutes = new Hono<{ Bindings: Env }>()
     if (!isValidEmail(email)) {
       throw Errors.InvalidEmail();
     }
+    // Refuse an impossible TLD outright — an address like "name@gmail.con" can
+    // never receive mail, so accepting it only books a permanent bounce that
+    // erodes our sending reputation. Surface the likely fix so the client can
+    // prompt a correction.
+    if (!hasValidTld(email)) {
+      const suggestion = suggestEmail(email);
+      throw Errors.ValidationError(
+        suggestion
+          ? `That email address doesn't look deliverable. Did you mean ${suggestion}?`
+          : "That email address doesn't look deliverable — please check the domain."
+      );
+    }
 
     // Validate custom fields
     const customFields = waitlist.customFields || [];
@@ -211,7 +284,14 @@ const publicRoutes = new Hono<{ Bindings: Env }>()
       .from(signups)
       .where(eq(signups.waitlistId, waitlist.id));
 
-    const position = (positionResult[0]?.maxPosition || 0) + 1;
+    // Public signups are floored at the waitlist's `reservedPositions`
+    // (default 0). Reserves let an operator hold positions 0..N-1 for
+    // friends-and-family seeded manually via the admin or direct DB
+    // write. Once a public signup lands, position is permanent — the
+    // schema's UNIQUE(waitlistId, position) prevents drift.
+    const reserved = waitlist.reservedPositions ?? 0;
+    const maxPos = positionResult[0]?.maxPosition || 0;
+    const position = Math.max(maxPos, reserved - 1) + 1;
 
     // Create signup
     const confirmationToken = useDoubleOptIn ? generateToken() : null;
@@ -240,14 +320,12 @@ const publicRoutes = new Hono<{ Bindings: Env }>()
     if (useDoubleOptIn) {
       // Confirmation email is required for double opt-in - let it throw if it fails
       await sendConfirmationEmail(emailCtx, waitlist, newSignup);
-    } else if (emailConfigured) {
-      // Welcome/admin emails are nice-to-have, don't fail the request
-      try {
-        await sendWelcomeEmail(emailCtx, waitlist, newSignup);
-        await sendAdminNotificationEmail(emailCtx, waitlist, newSignup);
-      } catch (error) {
-        console.error("[Signup] Failed to send welcome/notification email:", error);
-      }
+    } else {
+      // No double opt-in: the signup IS confirmed. Welcome them (if email is
+      // configured) and notify the operator. Both non-blocking; notifications
+      // for double opt-in fire on confirm instead, once the signup is real.
+      if (emailConfigured) deferWelcome(c, db, waitlist, newSignup);
+      deferNotify(c, waitlist, newSignup);
     }
 
     // Trigger webhook if configured
@@ -272,8 +350,50 @@ const publicRoutes = new Hono<{ Bindings: Env }>()
         ? "Please check your email to confirm your spot."
         : "You're on the list!",
       position,
+      // Server timestamps (anchored to the DB, not the client clock) so a
+      // returning user looking up their spot and a fresh signup agree.
+      createdAt: newSignup.createdAt,
+      confirmedAt: newSignup.confirmedAt,
       requiresConfirmation: useDoubleOptIn,
       redirectUrl: waitlist.redirectUrl || null,
+    });
+  })
+
+  // Position lookup — a returning member re-enters their email and gets their
+  // record back (position + custom fields) without an account system. Returns
+  // the same shape as a signup success so the client can reuse that code path.
+  .post("/:slug/lookup", dynamicCors, lookupRateLimit, zValidator("json", lookupSchema), async (c) => {
+    const { slug } = c.req.param();
+    const body = c.req.valid("json");
+    const db = createDb(c.env.DB);
+
+    const waitlist = await db.query.waitlists.findFirst({
+      where: eq(waitlists.slug, slug),
+    });
+    if (!waitlist) {
+      throw Errors.WaitlistNotFound();
+    }
+
+    const email = normalizeEmail(body.email);
+    if (!isValidEmail(email)) {
+      throw Errors.InvalidEmail();
+    }
+
+    const signup = await db.query.signups.findFirst({
+      where: and(eq(signups.waitlistId, waitlist.id), eq(signups.email, email)),
+    });
+
+    if (!signup || signup.status === "pending") {
+      throw Errors.SignupNotFound();
+    }
+
+    return c.json({
+      success: true,
+      position: signup.position,
+      email: signup.email,
+      customData: signup.customData || {},
+      createdAt: signup.createdAt,
+      confirmedAt: signup.confirmedAt,
     });
   })
 
@@ -318,14 +438,11 @@ const publicRoutes = new Hono<{ Bindings: Env }>()
       .where(eq(signups.id, signup.id));
 
     const confirmedSignup = { ...signup, status: "confirmed" as const, confirmedAt: new Date() };
-    const emailCtx = { env: c.env, baseUrl: getBaseUrl(c) };
 
-    try {
-      await sendWelcomeEmail(emailCtx, waitlist, confirmedSignup);
-      await sendAdminNotificationEmail(emailCtx, waitlist, confirmedSignup);
-    } catch (error) {
-      console.error("[Confirm] Failed to send emails:", error);
-    }
+    // Now that they've confirmed, send the welcome (idempotent campaign) and
+    // notify the operator — both deferred so the redirect/response is instant.
+    deferWelcome(c, db, waitlist, confirmedSignup);
+    deferNotify(c, waitlist, confirmedSignup);
 
     if (waitlist.webhookUrl) {
       triggerWebhook(waitlist.webhookUrl, {

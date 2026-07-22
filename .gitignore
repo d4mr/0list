@@ -18,6 +18,11 @@ node_modules/
 .env.local
 .dev.vars
 
+# Per-deploy config: holds your sender identity + SEALED secrets. Never commit
+# it to the upstream repo — copy waitlists.example.jsonc to waitlists.jsonc and
+# seal your own secrets. (Seeded automatically from the example on first build.)
+apps/api/src/config/waitlists.jsonc
+
 # OS
 .DS_Store
 

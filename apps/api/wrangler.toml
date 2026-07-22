@@ -3,29 +3,74 @@ main = "src/index.tsx"
 compatibility_date = "2024-12-30"
 compatibility_flags = ["nodejs_compat"]
 
-# Static assets (built web app)
+# The per-list config file (src/config/waitlists.jsonc) is imported as raw text
+# so its comments + trailing commas survive to runtime, where parseJsonc reads
+# it. (Distinct from *.json, which TS resolves as a typed object.)
+[[rules]]
+type = "Text"
+globs = ["**/*.jsonc"]
+fallthrough = true
+
+# Static assets (the built React admin at apps/web → copied into public/).
+# The ASSETS binding lets the worker serve index.html for SPA client routes.
 [assets]
 directory = "public"
+binding = "ASSETS"
 not_found_handling = "single-page-application"
 
-# D1 Database - UPDATE THIS after running: wrangler d1 create your-db-name
+# D1 Database — UPDATE database_id after: wrangler d1 create 0list-db
 [[d1_databases]]
 binding = "DB"
-database_name = "my-waitlist-db"
-database_id = "YOUR_DATABASE_ID"
+database_name = "0list-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "drizzle"
 
-# Email sending (Cloudflare Email Workers)
-# Uncomment and configure after setting up Email Routing on your domain
-# [[send_email]]
-# name = "ADMIN_EMAIL"
-# destination_address = "admin@yourdomain.com"
+# Cloudflare Email Sending binding. Enable sending on your domain once:
+#   wrangler email sending enable <your-domain>   (+ SPF/DKIM/DMARC)
+# Then the worker can send from any verified sender on that domain. Optional —
+# if unset, sends fail gracefully (signup still returns 200; campaigns skip).
+[[send_email]]
+name = "EMAIL"
+
+# Custom domain (uncomment + set to your admin/worker hostname):
+# [[routes]]
+# pattern = "waitlist.example.com"
+# custom_domain = true
 
 [vars]
-# For local dev without Cloudflare Access, leave these unset
-# The app will run in "dev mode" with auth bypassed
+# ── Global sender-identity defaults ──────────────────────────────────────
+# Per-list identity (config/waitlists.jsonc → identity) and per-campaign
+# overrides win over these; these are the floor. `from` must be a verified
+# sender on your Email Sending domain.
+EMAIL_FROM = "hello@mail.example.com"
+EMAIL_FROM_NAME = "Example"
+EMAIL_REPLY_TO = "team@example.com"
 
-# Production: Set these via `wrangler secret put` or in CF dashboard
+# Default email CTA target + canonical origin for links in sent mail.
+WAITLIST_PAGE_URL = "https://example.com/waitlist"
+BASE_URL = "https://waitlist.example.com"
+
+# CAN-SPAM: physical postal address shown in every email footer.
+EMAIL_POSTAL_ADDRESS = "Example Inc, 123 Example St, San Francisco, CA 94105"
+
+# Optional mailto: for List-Unsubscribe (only if you actually process it).
+# EMAIL_UNSUB_MAILTO = "unsubscribe@mail.example.com"
+
+# PostHog is STRICTLY opt-in: with no POSTHOG_API_KEY secret it's a no-op.
+# POSTHOG_HOST = "https://us.i.posthog.com"
+
+# ── Admin auth (Cloudflare Access) ───────────────────────────────────────
+# When both are set, the worker validates the Access JWT (jose). Unset → auth
+# is skipped (local dev only — never expose an unauthenticated deploy).
 # CF_ACCESS_TEAM_DOMAIN = "https://your-team.cloudflareaccess.com"
 # CF_ACCESS_AUD = "your-application-audience-tag"
-# RESEND_API_KEY = "re_xxx"
-# RESEND_FROM_EMAIL = "waitlist@yourdomain.com"
+
+# ── Secrets (set via `wrangler secret put`, NOT here) ────────────────────
+#   TRACKING_SECRET     HMAC secret for signed unsubscribe/click URLs
+#   CONFIG_SECRET_KEY   decrypts sealed secrets in config/waitlists.jsonc
+#                       (the value `0list config keygen` printed)
+#   POSTHOG_API_KEY     enables server-side analytics (opt-in)
+#
+# The email transport chain (Cloudflare → SMTP → Gmail) + all SMTP/Gmail
+# credentials live ENCRYPTED in config/waitlists.jsonc (TransportSchema), NOT
+# in env vars. The EMAIL binding above is the only sending credential here.

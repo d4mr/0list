@@ -7,6 +7,8 @@ import { AppError } from "./lib/errors";
 import { demoModeGuard, isDemoMode } from "./middleware/demo-mode";
 import publicRoutes from "./api/public";
 import adminRoutes from "./api/admin";
+import trackRoutes from "./api/track";
+import unsubRoutes from "./api/unsub";
 
 // Create app with proper typing
 const app = new Hono<{ Bindings: Env; Variables: Variables }>()
@@ -32,6 +34,12 @@ const app = new Hono<{ Bindings: Env; Variables: Variables }>()
     });
   })
   .route("/api/w", publicRoutes)
+  // Open/click tracking (/api/t) and unsubscribe (/api/u) are public and sit
+  // OUTSIDE the admin auth wall and the demo-mode write guard — they're hit by
+  // mail clients and link scanners, not browsers we control. The signed token
+  // IS the capability.
+  .route("/api/t", trackRoutes)
+  .route("/api/u", unsubRoutes)
   .route("/api/admin", adminRoutes);
 
 // Error handler
@@ -78,9 +86,12 @@ app.notFound(async (c) => {
       404
     );
   }
-  // For non-API routes, let the static asset handler serve index.html
-  // This enables client-side routing for the React SPA
-  return c.notFound();
+  // Non-API route → serve the SPA. The assets handler (not_found_handling =
+  // "single-page-application") returns index.html for unmatched paths. We
+  // re-wrap it in a fresh Response so logger/secureHeaders can still run.
+  // (NB: never `c.notFound()` here — that re-enters this handler and recurses.)
+  const res = await c.env.ASSETS.fetch(c.req.raw);
+  return new Response(res.body, res);
 });
 
 // Export app type for RPC client

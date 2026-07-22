@@ -16,10 +16,10 @@ This is a full-stack waitlist management application with a Hono backend (Cloudf
 │   ├── middleware/        # Hono middleware
 │   │   ├── auth.ts        # CF Access JWT verification
 │   │   └── rate-limit.ts  # Rate limiting
-│   ├── emails/            # Email templates (Resend)
-│   ├── lib/               # Utilities
-│   │   ├── errors.ts      # Error classes
-│   │   └── utils.ts       # Helper functions
+│   ├── emails/            # Templates + transport chain (CF Email/SMTP/Gmail) + campaign mailer
+│   ├── campaigns/         # Code-defined React Email campaigns + registry (CAMPAIGNS.md)
+│   ├── config/            # Sealed per-list JSONC config resolver (CONFIG.md)
+│   ├── lib/               # Utilities (errors, tracking, signed tokens, discord, ...)
 │   └── bindings.ts        # TypeScript types for env/context
 ├── web/                    # Frontend (React + Vite)
 │   └── CLAUDE.md          # Frontend-specific conventions (READ THIS)
@@ -144,8 +144,10 @@ app.get("/me", (c) => {
 
 Access via `c.env`:
 ```typescript
-const resendKey = c.env.RESEND_API_KEY;
-const db = c.env.DB; // D1 binding
+const db = c.env.DB;        // D1 binding
+const email = c.env.EMAIL;  // Cloudflare Email Sending binding (optional)
+// per-list email/notification config comes from the sealed JSONC file,
+// decrypted with c.env.CONFIG_SECRET_KEY — see apps/api/CONFIG.md
 ```
 
 ---
@@ -157,8 +159,9 @@ const db = c.env.DB; // D1 binding
 // src/bindings.ts
 export interface Env {
   DB: D1Database;
-  RESEND_API_KEY?: string;
-  RESEND_FROM_EMAIL?: string;
+  EMAIL?: EmailSendBinding;      // Cloudflare Email Sending
+  CONFIG_SECRET_KEY?: string;    // unlocks sealed enc:v1: config values
+  TRACKING_SECRET?: string;      // signs tracking/unsubscribe tokens
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
 }

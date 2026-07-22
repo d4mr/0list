@@ -1,43 +1,57 @@
-import { Resend } from "resend";
 import { render } from "@react-email/render";
-import { createMimeMessage } from "mimetext";
 import * as React from "react";
 import type { Env } from "../bindings";
 import type { Waitlist, Signup } from "../db/schema";
 import { ConfirmationEmail } from "./templates/confirmation";
-import { WelcomeEmail } from "./templates/welcome";
 import { AdminNotificationEmail } from "./templates/admin-notification";
+import { isEmailConfigured } from "./transport";
+import { sendMail } from "./transport";
+import { waitlistConfig } from "../config";
+
+// Transactional mail (double opt-in confirmation, operator new-signup ping)
+// goes through the transport shim (./transport.ts), which sends over the list's
+// failover chain (Cloudflare → SMTP relay → Gmail), resolved from the per-list
+// transport config. Marketing/announcement mail is a CODE CAMPAIGN — see
+// ./mailer.ts + src/campaigns. Opens/clicks are tracked by our own pixel/
+// redirect endpoints, so we don't need a provider with webhooks.
+
+export { isEmailConfigured };
 
 interface EmailContext {
   env: Env;
   baseUrl: string;
 }
 
-/**
- * Send confirmation email to user
- */
-/**
- * Check if email sending is configured
- */
-export function isEmailConfigured(env: Env): boolean {
-  return !!(env.RESEND_API_KEY && env.RESEND_FROM_EMAIL);
+// `slug` selects the per-list transport chain (decrypted from config).
+async function send(
+  env: Env,
+  slug: string,
+  opts: { to: string | string[]; subject: string; html: string; text?: string; fromName?: string }
+): Promise<void> {
+  if (!isEmailConfigured(env)) {
+    throw new Error("Email not configured. Set EMAIL_FROM and bind EMAIL (Cloudflare).");
+  }
+  const { transport } = await waitlistConfig(env, slug);
+  await sendMail(env, transport, {
+    to: opts.to,
+    from: { email: env.EMAIL_FROM!, name: opts.fromName || env.EMAIL_FROM_NAME || "0list" },
+    subject: opts.subject,
+    html: opts.html,
+    text: opts.text ?? "",
+  });
 }
 
 /**
- * Send confirmation email to user
- * Throws if email is not configured (confirmation emails are required for double opt-in)
+ * Double opt-in confirmation email. Required for waitlists with
+ * doubleOptIn enabled; throws if email isn't configured.
  */
 export async function sendConfirmationEmail(
   ctx: EmailContext,
   waitlist: Waitlist,
   signup: Signup
 ): Promise<void> {
-  if (!ctx.env.RESEND_API_KEY || !ctx.env.RESEND_FROM_EMAIL) {
-    throw new Error("Email not configured. Set RESEND_API_KEY and RESEND_FROM_EMAIL to enable double opt-in.");
-  }
-
   const confirmationUrl = `${ctx.baseUrl}/api/w/${waitlist.slug}/confirm/${signup.confirmationToken}`;
-  
+
   const html = await render(
     React.createElement(ConfirmationEmail, {
       waitlistName: waitlist.name,
@@ -48,59 +62,31 @@ export async function sendConfirmationEmail(
     })
   );
 
-  const resend = new Resend(ctx.env.RESEND_API_KEY);
-  
-  await resend.emails.send({
-    from: `${waitlist.emailFromName || waitlist.name} <${ctx.env.RESEND_FROM_EMAIL}>`,
+  await send(ctx.env, waitlist.slug, {
     to: signup.email,
-    subject: waitlist.emailSubjectConfirmation || `Confirm your spot on the ${waitlist.name} waitlist`,
+    fromName: waitlist.emailFromName || waitlist.name,
+    subject:
+      waitlist.emailSubjectConfirmation ||
+      `Confirm your spot on the ${waitlist.name} waitlist`,
     html,
+    text: `Confirm your spot on the ${waitlist.name} waitlist: ${confirmationUrl}`,
   });
 }
 
 /**
- * Send welcome email after confirmation
- */
-export async function sendWelcomeEmail(
-  ctx: EmailContext,
-  waitlist: Waitlist,
-  signup: Signup
-): Promise<void> {
-  if (!ctx.env.RESEND_API_KEY || !ctx.env.RESEND_FROM_EMAIL) {
-    console.log("[Email] Resend not configured, skipping welcome email");
-    return;
-  }
-
-  const html = await render(
-    React.createElement(WelcomeEmail, {
-      waitlistName: waitlist.name,
-      logoUrl: waitlist.logoUrl || undefined,
-      primaryColor: waitlist.primaryColor || "#6366f1",
-      position: signup.position,
-    })
-  );
-
-  const resend = new Resend(ctx.env.RESEND_API_KEY);
-  
-  await resend.emails.send({
-    from: `${waitlist.emailFromName || waitlist.name} <${ctx.env.RESEND_FROM_EMAIL}>`,
-    to: signup.email,
-    subject: waitlist.emailSubjectWelcome || `You're #${signup.position} on the ${waitlist.name} waitlist!`,
-    html,
-  });
-}
-
-/**
- * Send notification to admin using CF Email Workers or Resend
+ * Operator "new signup" notification. Recipients + on/off come from the git
+ * config (notifications.adminEmail), resolved by the caller — this just renders
+ * and sends. Best-effort; the caller runs it via waitUntil and logs failures.
  */
 export async function sendAdminNotificationEmail(
   ctx: EmailContext,
   waitlist: Waitlist,
-  signup: Signup
+  signup: Signup,
+  to: string[],
+  adminUrl: string
 ): Promise<void> {
-  if (!waitlist.notifyOnSignup) return;
-
-  const adminUrl = `${ctx.baseUrl}/admin/waitlists/${waitlist.id}/signups`;
+  if (!isEmailConfigured(ctx.env)) return;
+  if (to.length === 0) return;
 
   const html = await render(
     React.createElement(AdminNotificationEmail, {
@@ -113,52 +99,22 @@ export async function sendAdminNotificationEmail(
     })
   );
 
-  // Try CF Email Workers first if configured
-  if (ctx.env.ADMIN_EMAIL && waitlist.notifyEmail) {
-    try {
-      // Dynamic import for cloudflare:email (not available in local dev)
-      const { EmailMessage } = await import("cloudflare:email");
-      
-      const msg = createMimeMessage();
-      msg.setSender({ name: "0list", addr: `noreply@${new URL(ctx.baseUrl).hostname}` });
-      msg.setRecipient(waitlist.notifyEmail);
-      msg.setSubject(`New signup #${signup.position}: ${signup.email}`);
-      msg.addMessage({ contentType: "text/html", data: html });
-
-      const message = new EmailMessage(
-        `noreply@${new URL(ctx.baseUrl).hostname}`,
-        waitlist.notifyEmail,
-        msg.asRaw()
-      );
-      
-      await ctx.env.ADMIN_EMAIL.send(message);
-      return;
-    } catch (error) {
-      console.error("[Email] CF Email Workers failed:", error);
-      // Fall through to Resend
-    }
-  }
-
-  // Fallback to Resend
-  if (ctx.env.RESEND_API_KEY && ctx.env.RESEND_FROM_EMAIL && waitlist.notifyEmail) {
-    const resend = new Resend(ctx.env.RESEND_API_KEY);
-    
-    await resend.emails.send({
-      from: `0list <${ctx.env.RESEND_FROM_EMAIL}>`,
-      to: waitlist.notifyEmail,
-      subject: `New signup #${signup.position}: ${signup.email}`,
-      html,
-    });
-  } else {
-    console.log("[Email] Admin notification not configured, skipping");
-  }
+  await send(ctx.env, waitlist.slug, {
+    to,
+    fromName: waitlist.emailFromName || ctx.env.EMAIL_FROM_NAME || waitlist.name,
+    subject: `New signup #${signup.position}: ${signup.email}`,
+    html,
+    text: `New signup #${signup.position}: ${signup.email} on ${waitlist.name}`,
+  });
 }
 
 /**
- * Render email template for preview
+ * Render a TRANSACTIONAL email template to HTML for the dashboard preview.
+ * (Marketing/announcement campaigns are previewed separately via the Campaigns
+ * section — see the campaign preview endpoint in api/admin.ts.)
  */
 export async function renderEmailPreview(
-  template: "confirmation" | "welcome" | "admin-notification",
+  template: "confirmation" | "admin-notification",
   waitlist: Waitlist,
   sampleData: {
     email?: string;
@@ -168,7 +124,12 @@ export async function renderEmailPreview(
   },
   baseUrl: string
 ): Promise<string> {
-  const { email = "test@example.com", position = 47, customData = {}, referralSource } = sampleData;
+  const {
+    email = "test@example.com",
+    position = 47,
+    customData = {},
+    referralSource,
+  } = sampleData;
 
   switch (template) {
     case "confirmation":
@@ -178,16 +139,6 @@ export async function renderEmailPreview(
           logoUrl: waitlist.logoUrl || undefined,
           primaryColor: waitlist.primaryColor || "#6366f1",
           confirmationUrl: `${baseUrl}/api/w/${waitlist.slug}/confirm/sample-token`,
-          position,
-        })
-      );
-
-    case "welcome":
-      return render(
-        React.createElement(WelcomeEmail, {
-          waitlistName: waitlist.name,
-          logoUrl: waitlist.logoUrl || undefined,
-          primaryColor: waitlist.primaryColor || "#6366f1",
           position,
         })
       );
